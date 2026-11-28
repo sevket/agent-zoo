@@ -60,6 +60,8 @@ type Critter = {
   isExpanded: boolean
   /** the tool call waiting for the person to grant permission (label), cleared when the call ends */
   waiting?: string
+  /** since when its turn has ended while the engine still lists it as busy: it waits on background work it owns */
+  bgSince?: number
   /** when anything last happened to it (spawn, tool call, permission request / the publisher's updatedAt) */
   lastEventAt: number
   /** present for a run published through the external folder */
@@ -321,8 +323,48 @@ function startPoller($: EngineInterface) {
     poller = $.clock.every(POLL_MS, () => {
       pollN++
       if (!scanning && (zoo.length || isPaneOpen || pollN % IDLE_POLL_EVERY === 0)) void scanExternal($).catch(() => undefined)
+      void reconcileWaits($).catch(() => undefined)
     })
   } catch { poller = null }
+}
+
+// ---- background waits ----------------------------------------------------------------------------------------------
+// A subagent that ends its turn while background work of its own still runs (a long test, a build) has not finished:
+// the engine lists it as `waiting` (or still `running`/`pending`) and its report comes later. turn.complete alone
+// does not tell the two apart, so the engine's own list decides. Unknown (no list) falls back to sleeping, as before.
+const BUSY = new Set(['running', 'waiting', 'pending'])
+async function agentStatuses($: EngineInterface): Promise<Map<string, string> | null> {
+  try {
+    const list = await $.agent.list()
+    if (!Array.isArray(list)) return null
+    return new Map(list.map(a => [a.id, a.status as string]))
+  } catch { return null }
+}
+function putToSleep($: EngineInterface, c: Critter, durationMs?: number) {
+  c.phase = 'sleeping'
+  c.sleptAt = Date.now()
+  delete c.bgSince
+  if (durationMs !== undefined) c.durationMs = durationMs
+  else if (c.durationMs === undefined) c.durationMs = c.sleptAt - c.bornAt
+  startTicker($)
+  $.ui.invalidate('ui.render')
+}
+let reconciling = false
+/** For every critter waiting on its background work: still busy → keep it (and fresh); ended or gone → sleep. */
+async function reconcileWaits($: EngineInterface) {
+  if (reconciling || !zoo.some(c => c.bgSince !== undefined)) return
+  reconciling = true
+  try {
+    const st = await agentStatuses($)
+    if (!st) return
+    const now = Date.now()
+    for (const c of zoo) {
+      if (c.bgSince === undefined || c.phase !== 'working') continue
+      const s = st.get(c.id)
+      if (s !== undefined && BUSY.has(s)) c.lastEventAt = now
+      else putToSleep($, c)
+    }
+  } finally { reconciling = false }
 }
 
 // ---- pane ----------------------------------------------------------------------------------------------------------
@@ -354,6 +396,7 @@ function wake($: EngineInterface, id: string): Critter | undefined {
     delete c.sleptAt
     delete c.durationMs
   }
+  delete c.bgSince
   c.lastEventAt = Date.now()
   startTicker($)
   $.ui.invalidate('ui.render')
@@ -372,7 +415,8 @@ function tick($: EngineInterface) {
       zoo.splice(i, 1)
       if (c.ext) extRetired.add(c.ext.key) // its record stays in the folder: do not bring it back
       else retired.set(c.id, c)
-    } else if (c.phase === 'working' && stale > 0 && now - c.lastEventAt >= stale) {
+    } else if (c.phase === 'working' && c.bgSince === undefined && stale > 0 && now - c.lastEventAt >= stale) {
+      // (a critter waiting on its background work is not judged here: the engine's list decides, see reconcileWaits)
       // No event for hours: its end was never reported. Drop it instead of showing it as working forever.
       zoo.splice(i, 1)
       lost++
@@ -391,7 +435,7 @@ function stopTicker() { ticker?.cancel(); ticker = null }
 
 function counts() {
   const working = zoo.filter(c => c.phase === 'working').length
-  const waiting = zoo.filter(c => c.phase === 'working' && c.waiting !== undefined).length
+  const waiting = zoo.filter(c => c.phase === 'working' && (c.waiting !== undefined || c.bgSince !== undefined)).length
   return { working, sleeping: zoo.length - working, waiting }
 }
 function statusLine(): string {
@@ -404,6 +448,7 @@ function stateOf(c: Critter, now: number): string {
   if (c.phase === 'vanishing') return 'poof ✨'
   if (c.phase === 'working') {
     if (c.waiting !== undefined) return `⏳ waiting for permission · ${cut(c.waiting, 30)}`
+    if (c.bgSince !== undefined) return `⌛ waiting on its background work ${secs(now - c.bgSince)} · working ${secs(now - c.bornAt)}`
     const quiet = c.ext && now - c.lastEventAt >= QUIET_MS ? ` · quiet ${secs(now - c.lastEventAt)}` : ''
     return `working ${secs(now - c.bornAt)}${quiet}`
   }
@@ -417,7 +462,7 @@ function zooText(): string {
   if (!zoo.length) return `agent-zoo: nobody here. A subagent (or an external run published through zoo-run) shows up here when it is born. (${statusLine()})`
   const now = Date.now()
   const rows = zoo.map(c => {
-    const state = c.phase === 'working' ? (c.waiting !== undefined ? `waiting ⏳ for permission (${c.waiting})` : stateOf(c, now)) : c.phase === 'sleeping' ? (c.ext ? stateOf(c, now) : 'sleeping 💤') : 'poof ✨'
+    const state = c.phase === 'working' ? (c.waiting !== undefined ? `waiting ⏳ for permission (${c.waiting})` : c.bgSince !== undefined ? `waiting ⌛ on its background work ${secs(now - c.bgSince)}` : stateOf(c, now)) : c.phase === 'sleeping' ? (c.ext ? stateOf(c, now) : 'sleeping 💤') : 'poof ✨'
     const tok = c.usage ? `, tokens ${tokensText(c.usage)}` : ''
     const tools = c.ext && !c.ext.hasTools ? '' : `, ${c.tools} tools`
     return `- ${c.avatar} ${c.description || c.type} [${c.type}] — ${state}${tools}${c.last ? `, last: ${c.last}` : ''}${tok}`
@@ -528,17 +573,33 @@ export const register: Register = (on, options) => {
     if (id) {
       const c = zoo.find(x => x.id === id)
       if (c && c.phase === 'working') {
-        c.phase = 'sleeping'
-        c.sleptAt = Date.now()
-        c.durationMs = e.durationMs
         const u = (e as { usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; model?: string } }).usage
-        if (u) c.usage = { input: u.input_tokens ?? 0, output: u.output_tokens ?? 0, cacheRead: u.cache_read_input_tokens ?? 0, cacheWrite: u.cache_creation_input_tokens ?? 0, model: u.model ?? c.model }
-        startTicker($)
-        $.ui.invalidate('ui.render')
+        if (u) {
+          // A resumed critter adds up its turns.
+          const prev = c.usage
+          c.usage = { input: (prev?.input ?? 0) + (u.input_tokens ?? 0), output: (prev?.output ?? 0) + (u.output_tokens ?? 0), cacheRead: (prev?.cacheRead ?? 0) + (u.cache_read_input_tokens ?? 0), cacheWrite: (prev?.cacheWrite ?? 0) + (u.cache_creation_input_tokens ?? 0), model: u.model ?? c.model }
+        }
+        c.durationMs = (c.durationMs ?? 0) + e.durationMs
+        const s = (await agentStatuses($))?.get(id)
+        if (s !== undefined && BUSY.has(s) && !e.isAborted) {
+          // Its turn ended but its background work still runs: it is not done, keep it in sight.
+          c.bgSince = Date.now()
+          c.lastEventAt = c.bgSince
+          startTicker($)
+          $.ui.invalidate('ui.render')
+        } else putToSleep($, c, c.durationMs)
       }
     }
     return r
   })
+
+  // The agent's report on its way to the loop that waits for it: the run is over (completed, failed or stopped).
+  on('agent.report', async ($, e, next) => {
+    const r = await next(e)
+    const c = zoo.find(x => x.id === e.agentId)
+    if (c && c.phase === 'working' && c.bgSince !== undefined) putToSleep($, c)
+    return r
+  }).catch(($, e, next) => next(e))
 
   on('command.run', { command: COMMAND }, async ($, e) => runZooCommand($, e.args.trim()))
     .catch(($, e, next) => (next.called ? next(e) : { text: zooText() }))
@@ -586,7 +647,7 @@ export const register: Register = (on, options) => {
         {zoo.map(c => {
           const working = c.phase === 'working'
           const vanishFrame = c.sleptAt !== undefined ? Math.min(VANISH.length - 1, Math.floor(Math.max(0, now - c.sleptAt - sleepMs()) / (VANISH_MS / VANISH.length))) : 0
-          const mark = working ? (c.waiting !== undefined ? '⏳' : spin) : c.phase === 'sleeping' ? (c.ext?.failed ? '❌' : '💤') : VANISH[vanishFrame]
+          const mark = working ? (c.waiting !== undefined ? '⏳' : c.bgSince !== undefined ? '⌛' : spin) : c.phase === 'sleeping' ? (c.ext?.failed ? '❌' : '💤') : VANISH[vanishFrame]
           const state = stateOf(c, now)
           return (
             <Box key={`box-${c.id}`} flexDirection="column" marginTop={1} paddingX={1} borderStyle={working ? 'round' : 'single'} borderColor={c.color} borderDimColor={!working} hover={{ borderStyle: 'bold' }}>

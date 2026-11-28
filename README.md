@@ -22,9 +22,9 @@ Answer `y` to add the marketplace, pick the **user** scope, keep or change the o
 
 ## What you see
 
-- **Header**: `N working`, `N waiting` (only when someone waits for permission), `N sleeping`, `N born` (and `N lost`, see below).
+- **Header**: `N working`, `N waiting` (only when someone waits for permission or on its own background work), `N sleeping`, `N born` (and `N lost`, see below).
 - **One card per subagent**, bordered in its own color, with an avatar by type (🔍 Explore, 🗺️ Plan, 🤖 general-purpose, 📚 claude-code-guide, 🌐 web-fetch, 🛸 agy, …):
-  - type · model · state (`working 21s`, `⏳ waiting for permission · Bash git status`, `sleeping 7s · worked 21s`, `poof ✨`)
+  - type · model · state (`working 21s`, `⏳ waiting for permission · Bash git status`, `⌛ waiting on its background work 4m · working 12m`, `sleeping 7s · worked 21s`, `poof ✨`)
   - tool count, token usage (`tokens ↑1.2k ↓300 ⟳15k`, written when the turn ends)
   - the last tool call, and under **details** the task description, the prompt and the last tool calls
 - **Chips** at the bottom: `/zoo close`, `/zoo text`, `🛸 external`, `⚙ settings`. Click a chip to read what it does, then run it.
@@ -100,7 +100,7 @@ Set at install time or later via `/plugin` → agent-zoo → configure.
 
 A single hooks module (`hooks/register.tsx`), no network, no processes; the only file access is listing and reading the external-runs folder:
 
-- `agent.spawn` creates the critter, `tool.call` counts its tools and keeps the last ones, `turn.complete` of the subagent puts it to sleep and records its token usage.
+- `agent.spawn` creates the critter, `tool.call` counts its tools and keeps the last ones, `turn.complete` of the subagent puts it to sleep and records its token usage, unless `$.agent.list()` still lists it as busy (`running`/`waiting`/`pending`): a subagent that ended its turn to wait for its own background work (a long test run, a build) stays on the card as `⌛ waiting on its background work` until its `agent.report` arrives or the engine no longer lists it as busy (checked with every 3 s poll). Such a critter is not dropped as lost while the engine lists it busy. Needs Claude Code 2.1.330 or later (`agent.report`).
 - `classic.PermissionRequest` marks the critter as waiting when the engine asks you for permission on one of its tool calls; the mark clears when the call ends.
 - A poller reads the external-runs folder (only changed files are read again); `bin/zoo-run` or any other writer feeds it.
 - A clock ticks the spinner and the sleep/poof/lost timers while anyone is in the zoo, and stops when the zoo is empty.

@@ -166,3 +166,85 @@ test('a critter that already went poof comes back as itself when its subagent re
   expect(r.text).toContain('long job [Explore] — working')
   expect(r.text).toContain('1 working · 0 sleeping · 1 born so far')
 })
+
+// A subagent that ends its turn to wait for its own background work (a long test run) is not done: the engine still
+// lists it as waiting. It must stay in sight until its report, or until the engine no longer lists it as busy.
+function statuses(on: On, s: Record<string, string>) {
+  on('agent.list', () => ({ value: Object.entries(s).map(([id, status]) => ({ id, description: id, type: 'general-purpose', status })) }))
+  return s
+}
+
+test('a subagent whose turn ends while its background work runs stays working (waiting) until its report', async ($, on) => {
+  world(on)
+  const st = statuses(on, {})
+  on('agent.report', ($, e) => ({ text: e.text }))
+  await $.session.start(session)
+  const s = await spawn($, 'general-purpose', 'release job')
+  st[s.agentId!] = 'waiting'
+  await $.turn.complete(done(s.agentId!))
+  let r = await $.command.run(run('text'))
+  expect(r.text).toContain('release job [general-purpose] — waiting ⌛ on its background work')
+  expect(r.text).toContain('1 working (1 waiting) · 0 sleeping')
+  expect(r.text).not.toContain('sleeping 💤')
+  st[s.agentId!] = 'completed'
+  await $.agent.report({ agentId: s.agentId!, subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'report' })
+  r = await $.command.run(run('text'))
+  expect(r.text).toContain('sleeping 💤')
+  expect(r.text).toContain('0 working · 1 sleeping')
+})
+
+test('a waiting subagent falls asleep when the engine stops listing it as busy (no report seen)', async ($, on) => {
+  const w = world(on)
+  const st = statuses(on, {})
+  await $.session.start(session)
+  const s = await spawn($, 'general-purpose', 'e2e job')
+  st[s.agentId!] = 'waiting'
+  await $.turn.complete(done(s.agentId!))
+  await w.clock.advance(3000)
+  let r = await $.command.run(run('text'))
+  expect(r.text).toContain('waiting ⌛ on its background work')
+  st[s.agentId!] = 'completed'
+  await w.clock.advance(3000)
+  r = await $.command.run(run('text'))
+  expect(r.text).toContain('0 working · 1 sleeping')
+})
+
+test('a waiting subagent that resumes with tool calls is plain working again', async ($, on) => {
+  world(on)
+  const st = statuses(on, {})
+  await $.session.start(session)
+  const s = await spawn($, 'general-purpose', 'build job')
+  st[s.agentId!] = 'waiting'
+  await $.turn.complete(done(s.agentId!))
+  await $.tool.call({ tool: 'Read', file_path: '/w/build.log', agentId: s.agentId })
+  const r = await $.command.run(run('text'))
+  expect(r.text).toContain('build job [general-purpose] — working')
+  expect(r.text).not.toContain('background work')
+  expect(r.text).toContain('1 working · 0 sleeping')
+})
+
+test('a subagent the engine lists as completed at turn end sleeps at once', async ($, on) => {
+  world(on)
+  const st = statuses(on, {})
+  await $.session.start(session)
+  const s = await spawn($, 'Explore', 'quick look')
+  st[s.agentId!] = 'completed'
+  await $.turn.complete(done(s.agentId!))
+  const r = await $.command.run(run('text'))
+  expect(r.text).toContain('sleeping 💤')
+})
+
+test('a subagent waiting on long background work is not dropped as lost while the engine lists it busy', { options: { staleMinutes: 0.005 } }, async ($, on) => {
+  const w = world(on)
+  const st = statuses(on, {})
+  await $.session.start(session)
+  const s = await spawn($, 'general-purpose', 'long e2e')
+  st[s.agentId!] = 'waiting'
+  await $.turn.complete(done(s.agentId!))
+  await new Promise(res => setTimeout(res, 450)) // stale window is 300 ms
+  await w.clock.advance(3000) // the poll refreshes it from the engine's list
+  await w.clock.advance(350)
+  const r = await $.command.run(run('text'))
+  expect(r.text).toContain('long e2e')
+  expect(r.text).not.toContain('lost')
+})
