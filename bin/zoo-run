@@ -2,7 +2,7 @@
 # zoo-run — show a process that is not a Claude subagent (an `agy` run, a build, a script) in the agent-zoo pane.
 #
 #   zoo-run --name <name> [--kind agy] [--model <m>] [--task "<summary>"] [--log <file>] [--id <id>]
-#           [--count <regex>] [--interval <s>] [--avatar <emoji>] -- <command...>
+#           [--count <regex>] [--interval <s>] [--avatar <emoji>] [--session <id>] -- <command...>
 #
 # It keeps a record at  $ZOO_DIR/<id>.json  (default ~/.claude/agent-zoo/external/<id>.json), which the agent-zoo mod
 # polls:  running while the command runs, refreshed every --interval seconds (default 10) with the newest meaningful
@@ -19,9 +19,10 @@
 #   --id        record id / file name (default: --name, made file-safe). Re-running with the same id replaces the record
 #   --interval  seconds between refreshes (default 10)
 #   --avatar    one or two emoji overriding the kind's avatar
+#   --session   session id this run belongs to (default: $ZOO_SESSION, else $CLAUDE_CODE_SESSION_ID; omitted when empty)
 set -u
 
-name=""; kind="external"; model=""; task=""; log=""; id=""; count=""; interval=10; avatar=""
+name=""; kind="external"; model=""; task=""; log=""; id=""; count=""; interval=10; avatar=""; session=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) name=${2-}; shift 2 ;;
@@ -33,6 +34,7 @@ while [ $# -gt 0 ]; do
     --count) count=${2-}; shift 2 ;;
     --interval) interval=${2-}; shift 2 ;;
     --avatar) avatar=${2-}; shift 2 ;;
+    --session) session=${2-}; shift 2 ;;
     --) shift; break ;;
     -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) break ;;
@@ -48,6 +50,7 @@ case "$interval" in ''|*[!0-9]*) interval=10 ;; esac
 id=${id//[^A-Za-z0-9._-]/-}
 [ -z "$name" ] && name=$id
 task=${task:0:300}
+[ -z "$session" ] && session=${ZOO_SESSION:-${CLAUDE_CODE_SESSION_ID-}}
 
 dir=${ZOO_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/agent-zoo/external}
 mkdir -p "$dir" 2>/dev/null || { echo "zoo-run: cannot create $dir (the command runs without a record)" >&2; dir=""; }
@@ -87,6 +90,7 @@ write_state() { # write_state <running|done|failed> [exitCode]
   [ -n "$code" ] && extra="$extra,\"exitCode\":$code"
   [ -n "$tools" ] && extra="$extra,\"tools\":$tools"
   if [ -n "$avatar" ]; then jstr "$avatar"; extra="$extra,\"avatar\":$J"; fi
+  if [ -n "$session" ]; then jstr "$session"; extra="$extra,\"session\":$J"; fi
   jstr "$id"; jid=$J; jstr "$name"; jname=$J; jstr "$kind"; jkind=$J; jstr "$model"; jmodel=$J
   jstr "$task"; jtask=$J; jstr "$log"; jlog=$J; jstr "$LAST"; jlast=$J
   tmp="$dir/.$id.$$.tmp"

@@ -27,7 +27,7 @@ Answer `y` to add the marketplace, pick the **user** scope, keep or change the o
   - type · model · state (`working 21s`, `⏳ waiting for permission · Bash git status`, `⌛ waiting on its background work 4m · working 12m`, `sleeping 7s · worked 21s`, `poof ✨`)
   - tool count, token usage (`tokens ↑1.2k ↓300 ⟳15k`, written when the turn ends)
   - the last tool call, and under **details** the task description, the prompt and the last tool calls
-- **Chips** at the bottom: `/zoo close`, `/zoo text`, `🛸 external`, `⚙ settings`. Click a chip to read what it does, then run it.
+- **Chips** at the bottom: `/zoo close`, `/zoo text`, `🛸 external`, `⚙ settings`, and a scope toggle (`🔎 this session` / `🔎 all sessions`). Click a help chip to read what it does and run it, or click the scope chip to switch views.
 
 ## Commands
 
@@ -36,6 +36,8 @@ Answer `y` to add the marketplace, pick the **user** scope, keep or change the o
 | `/zoo` | opens the pane (not a toggle) |
 | `/zoo close` | closes it; it reopens by itself when the next subagent is born after the current batch |
 | `/zoo text` | prints the same information as plain text (for the CLI, or when a pane cannot be placed) |
+| `/zoo all` | shows runs from every session |
+| `/zoo mine` | shows only this session (the default) |
 
 ## External runs
 
@@ -45,7 +47,7 @@ Anything that runs for a while can be shown as a critter, not only Claude subage
 
 ```
 zoo-run --name <name> [--kind agy] [--model <m>] [--task "<summary>"] [--log <file>] [--id <id>]
-        [--count <regex>] [--interval <s>] [--avatar <emoji>] -- <command...>
+        [--count <regex>] [--interval <s>] [--avatar <emoji>] [--session <id>] -- <command...>
 ```
 
 It runs the command (stdin, stdout, stderr and the exit code pass through), writes `running` at the start, refreshes the record every `--interval` seconds (default 10) with the newest meaningful line of `--log` as the card's `▸` line, and writes `done` or `failed` with the exit code when the command ends. Plain bash, no dependencies; records older than 7 days are cleaned up on start. Example with the Antigravity CLI:
@@ -78,8 +80,13 @@ Each prompt starts a run: the card is titled with the session title (until OpenC
 | `last` | newest activity line |
 | `tools` | optional step or tool count; without it the card says *external run* |
 | `avatar` | optional emoji overriding the kind's avatar |
+| `session` | optional session id (up to 80 chars) scoping the run to one Claude Code session; omitted means visible in every session |
 
 The mod treats a record as untrusted input: fields are type-checked and clamped, a broken file is ignored, and nothing in it is ever executed. Deleting the file removes the critter.
+
+### Session scope
+
+By default each pane shows only its own Claude Code session: external records tagged with another session id stay hidden (and do not open the pane or move the `born` / `lost` counters). Records without a `session` field (older records, manual `zoo-run` calls, the OpenCode plugin) and sessions whose id cannot be read are always visible. `bin/zoo-run` tags a record from `--session <id>`, falling back to `$ZOO_SESSION` and then `$CLAUDE_CODE_SESSION_ID` (omitting the field if none is set). Click the `🔎 this session` / `🔎 all sessions` chip or run `/zoo all` and `/zoo mine` to switch between this session and all sessions.
 
 ## Lost critters
 

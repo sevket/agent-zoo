@@ -22,6 +22,7 @@ import type { Register, EngineInterface, FsEntry } from 'claude-code'
 
 type Opts = { autoOpen?: boolean; sleepSeconds?: number; staleMinutes?: number; externalDir?: string }
 type Phase = 'working' | 'sleeping' | 'vanishing'
+type Scope = 'session' | 'all'
 type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; model: string }
 type ExtState = 'running' | 'done' | 'failed'
 /** One record of the external folder, validated and clamped (see parseExternal). */
@@ -40,6 +41,7 @@ type ExtRecord = {
   tools?: number
   avatar?: string
   log?: string
+  session?: string
 }
 type Critter = {
   id: string
@@ -64,6 +66,8 @@ type Critter = {
   bgSince?: number
   /** when anything last happened to it (spawn, tool call, permission request / the publisher's updatedAt) */
   lastEventAt: number
+  /** session id this critter belongs to (absent for unscoped external records) */
+  sid?: string
   /** present for a run published through the external folder */
   ext?: { key: string; log: string; hasTools: boolean; failed: boolean; exitCode?: number }
 }
@@ -97,7 +101,7 @@ const PALETTE = ['cyan', 'magenta', 'success', 'warning', 'claude', 'merged', 's
 const CHIPS: Array<{ key: string; label: string; help: string; run?: { command: string; args: string } }> = [
   { key: 'chip-close', label: '/zoo close', help: 'Closes the pane. Once nobody is working and a new agent is born it reopens by itself (if autoOpen is on).', run: { command: COMMAND, args: 'close' } },
   { key: 'chip-text', label: '/zoo text', help: 'Writes the same info into the chat as plain text; for the CLI and surfaces where the pane cannot be placed.', run: { command: COMMAND, args: 'text' } },
-  { key: 'chip-ext', label: '🛸 external', help: 'Runs outside Claude (agy, scripts, builds) show up here when they are started through bin/zoo-run, which keeps a record in <claude dir>/agent-zoo/external/<id>.json. See the README.' },
+  { key: 'chip-ext', label: '🛸 external', help: 'Runs outside Claude (agy, scripts, builds) show up here when they are started through bin/zoo-run, which keeps a record in <claude dir>/agent-zoo/external/<id>.json. By default only this session is shown; click the scope chip or run /zoo all and /zoo mine to switch. See the README.' },
   { key: 'chip-cfg', label: '⚙ settings', help: '/plugin → agent-zoo → configure: autoOpen (open on first birth), sleepSeconds (sleep duration, default 20), staleMinutes (drop a working critter with no event for this long, default 120), externalDir (override the external folder).' },
 ]
 
@@ -105,8 +109,11 @@ let opts: Opts = {}
 const zoo: Critter[] = []
 /** Critters that already went poof, by agent id: a subagent that resumes after that comes back as itself, not reborn. */
 const retired = new Map<string, Critter>()
-let born = 0
-let lost = 0
+/** Born / lost counts bucketed by session id ('' for unscoped records) so counts filter with scope. */
+const bornBySid = new Map<string, number>()
+const lostBySid = new Map<string, number>()
+let curSid = ''
+let scope: Scope = 'session'
 let paletteAt = 0
 let isPaneOpen = false
 let closedByPerson = false
@@ -153,6 +160,28 @@ function sleepMs() { return Math.max(0.01, opts.sleepSeconds ?? 20) * 1000 }
 /** 0 (or less) switches the lost-critter rule off */
 function staleMs() { return (opts.staleMinutes ?? DEFAULT_STALE_MINUTES) * 60_000 }
 
+function isVisible(sid?: string): boolean {
+  return scope === 'all' || !sid || !curSid || sid === curSid
+}
+function visibleZoo(): Critter[] {
+  return zoo.filter(c => isVisible(c.sid))
+}
+function bump(m: Map<string, number>, sid?: string) {
+  const key = sid || ''
+  m.set(key, (m.get(key) ?? 0) + 1)
+}
+function countVisible(m: Map<string, number>): number {
+  let n = 0
+  for (const [sid, v] of m) if (isVisible(sid || undefined)) n += v
+  return n
+}
+async function refreshSessionId($: EngineInterface): Promise<void> {
+  try {
+    const id = await $.session.id()
+    if (typeof id === 'string' && id.trim()) curSid = id.trim()
+  } catch { /* older engine or test without a session.id mock: stay unscoped */ }
+}
+
 // ---- external runs -------------------------------------------------------------------------------------------------
 
 function num(v: unknown): number | undefined { return typeof v === 'number' && Number.isFinite(v) ? v : undefined }
@@ -172,6 +201,7 @@ function parseExternal(text: string, mtimeMs: number): ExtRecord | null {
   const startedAt = toMs(num(o.startedAt)) ?? updatedAt
   const state: ExtState = o.state === 'done' || o.state === 'failed' ? o.state : 'running'
   const avatar = typeof o.avatar === 'string' ? Array.from(o.avatar.trim()).slice(0, 2).join('') : ''
+  const session = typeof o.session === 'string' ? o.session.replace(/\s+/g, ' ').trim().slice(0, 80) : ''
   const tools = num(o.tools)
   return {
     id,
@@ -188,6 +218,7 @@ function parseExternal(text: string, mtimeMs: number): ExtRecord | null {
     tools: tools === undefined ? undefined : Math.max(0, Math.floor(tools)),
     avatar: avatar || undefined,
     log: str(o.log, 300) || undefined,
+    session: session || undefined,
   }
 }
 
@@ -220,6 +251,7 @@ function extCritter(r: ExtRecord, now: number): Critter {
     model: r.model,
     isExpanded: false,
     lastEventAt: Math.min(r.updatedAt, now),
+    sid: r.session,
     ext: { key, log: r.log ?? '', hasTools: r.tools !== undefined, failed: r.state === 'failed', exitCode: r.exitCode },
   }
 }
@@ -238,18 +270,21 @@ function applyExternal(recs: ExtRecord[]): boolean {
     const lastEventAt = Math.min(r.updatedAt, now)
     if (!c) {
       if (r.state === 'running') {
-        if (stale > 0 && now - lastEventAt >= stale) { extRetired.add(key); lost++; continue } // left behind by a dead publisher
-        if (!zoo.some(x => x.phase === 'working')) closedByPerson = false // a new party
-        newWorking = true
+        if (stale > 0 && now - lastEventAt >= stale) { extRetired.add(key); bump(lostBySid, r.session); continue } // left behind by a dead publisher
+        if (isVisible(r.session)) {
+          if (!visibleZoo().some(x => x.phase === 'working')) closedByPerson = false // a new party
+          newWorking = true
+        }
       } else if (now - Math.min(now, r.endedAt ?? r.updatedAt) >= sleepMs() + VANISH_MS) {
         extRetired.add(key) // long finished before we ever saw it
         continue
       }
       zoo.push(extCritter(r, now))
-      born++
+      bump(bornBySid, r.session)
       continue
     }
     if (c.phase === 'vanishing' || !c.ext) continue
+    c.sid = r.session
     c.model = r.model || c.model
     c.description = cut(r.name, 60)
     c.prompt = r.task || c.prompt
@@ -285,6 +320,7 @@ function scanExternal($: EngineInterface): Promise<void> {
 }
 async function scanOnce($: EngineInterface): Promise<void> {
   try {
+    await refreshSessionId($)
     if (externalPath === undefined) externalPath = await externalDir($)
     const dir = externalPath
     if (!dir) return
@@ -419,7 +455,7 @@ function tick($: EngineInterface) {
       // (a critter waiting on its background work is not judged here: the engine's list decides, see reconcileWaits)
       // No event for hours: its end was never reported. Drop it instead of showing it as working forever.
       zoo.splice(i, 1)
-      lost++
+      bump(lostBySid, c.sid)
       if (c.ext) extRetired.add(c.ext.key)
       else retired.set(c.id, c)
     }
@@ -434,12 +470,13 @@ function startTicker($: EngineInterface) {
 function stopTicker() { ticker?.cancel(); ticker = null }
 
 function counts() {
-  const working = zoo.filter(c => c.phase === 'working').length
-  const waiting = zoo.filter(c => c.phase === 'working' && (c.waiting !== undefined || c.bgSince !== undefined)).length
-  return { working, sleeping: zoo.length - working, waiting }
+  const vis = visibleZoo()
+  const working = vis.filter(c => c.phase === 'working').length
+  const waiting = vis.filter(c => c.phase === 'working' && (c.waiting !== undefined || c.bgSince !== undefined)).length
+  return { working, sleeping: vis.length - working, waiting, born: countVisible(bornBySid), lost: countVisible(lostBySid) }
 }
 function statusLine(): string {
-  const { working, sleeping, waiting } = counts()
+  const { working, sleeping, waiting, born, lost } = counts()
   return `${working} working${waiting ? ` (${waiting} waiting)` : ''} · ${sleeping} sleeping · ${born} born so far${lost ? ` · ${lost} lost` : ''}`
 }
 
@@ -459,9 +496,14 @@ function stateOf(c: Critter, now: number): string {
 }
 
 function zooText(): string {
-  if (!zoo.length) return `agent-zoo: nobody here. A subagent (or an external run published through zoo-run) shows up here when it is born. (${statusLine()})`
+  const vis = visibleZoo()
+  if (!vis.length) {
+    const hidden = zoo.length
+    const hint = hidden ? ` (${hidden} in other sessions — /zoo all to show)` : ''
+    return `agent-zoo: nobody here.${hint} A subagent (or an external run published through zoo-run) shows up here when it is born. (${statusLine()})`
+  }
   const now = Date.now()
-  const rows = zoo.map(c => {
+  const rows = vis.map(c => {
     const state = c.phase === 'working' ? (c.waiting !== undefined ? `waiting ⏳ for permission (${c.waiting})` : c.bgSince !== undefined ? `waiting ⌛ on its background work ${secs(now - c.bgSince)}` : stateOf(c, now)) : c.phase === 'sleeping' ? (c.ext ? stateOf(c, now) : 'sleeping 💤') : 'poof ✨'
     const tok = c.usage ? `, tokens ${tokensText(c.usage)}` : ''
     const tools = c.ext && !c.ext.hasTools ? '' : `, ${c.tools} tools`
@@ -478,20 +520,33 @@ async function runZooCommand($: EngineInterface, arg: string): Promise<{ text: s
     closedByPerson = true
     return { text: 'agent-zoo pane closed.' }
   }
+  if (arg === 'all' || arg === 'mine' || arg === 'session') {
+    scope = arg === 'all' ? 'all' : 'session'
+    $.ui.invalidate('ui.render')
+    await scanExternal($)
+    return {
+      text: scope === 'all'
+        ? `agent-zoo: showing all sessions (${statusLine()}). /zoo mine shows only this session.`
+        : `agent-zoo: showing this session only (${statusLine()}). /zoo all shows all sessions.`,
+    }
+  }
   await scanExternal($)
   if (arg === 'text') return { text: zooText() }
   closedByPerson = false
   if (!(await openPane($))) return { text: zooText() }
   startTicker($)
-  return { text: `agent-zoo pane is open. ${statusLine()}. /zoo close closes it, /zoo text prints it as text.` }
+  return { text: `agent-zoo pane is open. ${statusLine()}. /zoo close closes it, /zoo text prints it as text, /zoo all|mine switches scope.` }
 }
 
 export const register: Register = (on, options) => {
   opts = (options ?? {}) as Opts
   externalPath = undefined
+  curSid = ''
+  scope = 'session'
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: COMMAND, description: 'Subagent zoo: who was born, what they are doing, who is sleeping (pane)', argumentHint: '[close|text]' })
+    await $.command.register({ name: COMMAND, description: 'Subagent zoo: who was born, what they are doing, who is sleeping (pane)', argumentHint: '[close|text|all|mine]' })
+    await refreshSessionId($)
     startPoller($)
     void scanExternal($).catch(() => undefined)
     return next(e)
@@ -501,9 +556,11 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     if (r.deny === undefined && r.agentId) {
       if (wake($, r.agentId)) return r
+      await refreshSessionId($)
       // A new party starts when nobody is working any more (sleeping critters do not count): a person who closed
       // the pane during the last party gets it back for the next one.
-      if (!zoo.some(c => c.phase === 'working')) closedByPerson = false
+      if (!visibleZoo().some(c => c.phase === 'working')) closedByPerson = false
+      const sid = curSid || undefined
       zoo.push({
         id: r.agentId,
         type: e.subagentType,
@@ -519,8 +576,9 @@ export const register: Register = (on, options) => {
         model: r.model ?? '',
         isExpanded: false,
         lastEventAt: Date.now(),
+        sid,
       })
-      born++
+      bump(bornBySid, sid)
       if (opts.autoOpen !== false && !closedByPerson && !(await isUp($))) await openPane($)
       startTicker($)
       $.ui.invalidate('ui.render')
@@ -621,7 +679,9 @@ export const register: Register = (on, options) => {
     const w = Math.max(30, (e.props.bodyColumns ?? 80) - 4)
     const now = Date.now()
     const spin = SPIN[frame % SPIN.length]
-    const { working, sleeping, waiting } = counts()
+    const vis = visibleZoo()
+    const hidden = zoo.length - vis.length
+    const { working, sleeping, waiting, born, lost } = counts()
     const toggleHelp = (key: string) => { helpKey = helpKey === key ? null : key; $.ui.invalidate('ui.render') }
     // A chip does NOT call its own command via $.command.run: the engine skips a mod's own hooks on that mod's own call
     // ("no command.run hook answered"). Call the inner function directly and toast the result.
@@ -637,14 +697,15 @@ export const register: Register = (on, options) => {
           <Text dimColor>{`${born} born${lost ? ` · ${lost} lost` : ''}`}</Text>
         </Box>
 
-        {zoo.length === 0 && (
+        {vis.length === 0 && (
           <Box marginTop={1} flexDirection="column" borderStyle="round" borderDimColor paddingX={1}>
             <Text dimColor>🌙 All quiet here. The lights come on when a subagent is born;</Text>
             <Text dimColor>when its work is done it sleeps, then goes poof.</Text>
+            {hidden > 0 && <Text dimColor>{`${hidden} in other sessions — click the scope chip or run /zoo all to show.`}</Text>}
           </Box>
         )}
 
-        {zoo.map(c => {
+        {vis.map(c => {
           const working = c.phase === 'working'
           const vanishFrame = c.sleptAt !== undefined ? Math.min(VANISH.length - 1, Math.floor(Math.max(0, now - c.sleptAt - sleepMs()) / (VANISH_MS / VANISH.length))) : 0
           const mark = working ? (c.waiting !== undefined ? '⏳' : c.bgSince !== undefined ? '⌛' : spin) : c.phase === 'sleeping' ? (c.ext?.failed ? '❌' : '💤') : VANISH[vanishFrame]
@@ -699,6 +760,9 @@ export const register: Register = (on, options) => {
               <Text color={helpKey === chip.key ? 'claude' : 'ide'} inverse>{` ${chip.label} `}</Text>
             </Button>
           ))}
+          <Button key="chip-scope" plain onPress={() => runChip({ command: COMMAND, args: scope === 'session' ? 'all' : 'mine' })}>
+            <Text color={scope === 'all' ? 'claude' : 'ide'} inverse>{scope === 'session' ? ' 🔎 this session ' : ' 🔎 all sessions '}</Text>
+          </Button>
         </Box>
         {CHIPS.filter(chip => chip.key === helpKey).map(chip => (
           <Box flexDirection="column" borderStyle="round" borderColor="claude" paddingX={1}>

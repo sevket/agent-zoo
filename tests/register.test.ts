@@ -248,3 +248,18 @@ test('a subagent waiting on long background work is not dropped as lost while th
   expect(r.text).toContain('long e2e')
   expect(r.text).not.toContain('lost')
 })
+
+test('subagents are tagged with the current session and stay visible across /zoo mine and /zoo all', async ($, on) => {
+  world(on)
+  on('session.id', () => ({ value: 'sess-1' }))
+  await $.session.start(session)
+  await spawn($, 'Explore', 'session work')
+  let r = await $.command.run(run('text'))
+  expect(r.text).toContain('session work [Explore] — working')
+  r = await $.command.run(run('all'))
+  expect(r.text).toContain('showing all sessions')
+  expect(r.text).toContain('1 working')
+  r = await $.command.run(run('mine'))
+  expect(r.text).toContain('showing this session only')
+  expect(r.text).toContain('1 working')
+})

@@ -100,3 +100,30 @@ test('external runs render as cards: kind avatar, last line, details with task a
     await ui.unmount()
   }
 })
+
+test('scope chip toggles between this session and all sessions, filtering cards, empty state and counts', async ($, on) => {
+  const now = Date.now()
+  externalWorld(on, {
+    'other.json': { id: 'other', name: 'other-run', kind: 'agy', model: 'gemini', task: 'Foreign job', startedAt: now - 3000, updatedAt: now, state: 'running', last: 'step 1', session: 'sess-b' },
+  })
+  on('session.id', () => ({ value: 'sess-a' }))
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start(session)
+  await $.command.run({ command: 'zoo', args: 'text', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ plugin: 'agent-zoo', surface, ...PANE })
+    expect(await ui.find({ type: 'Text', text: /All quiet here/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /1 in other sessions/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /0 born/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /other-run/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /this session/ })).toBeDefined()
+    await ui.press({ key: 'chip-scope' })
+    expect(await ui.find({ type: 'Text', text: /all sessions/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /other-run/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /1 born/ })).toBeDefined()
+    await ui.press({ key: 'chip-scope' })
+    expect(await ui.find({ type: 'Text', text: /this session/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /other-run/ })).toBeUndefined()
+    await ui.unmount()
+  }
+})

@@ -10,9 +10,11 @@ const H = 3600_000
 
 type File = { text: string; mtimeMs: number }
 
-function world(on: On, o: { placed?: boolean } = {}) {
+function world(on: On, o: { placed?: boolean; sid?: string | null } = {}) {
   mock.store(on, {})
   mock.env(on, { HOME: '/h' })
+  if (o.sid === null) on('session.id', () => { throw new Error('unavailable') })
+  else if (o.sid !== undefined) on('session.id', () => ({ value: o.sid! }))
   const opened: string[] = []
   const files = new Map<string, File>()
   let stamp = 1000
@@ -208,4 +210,79 @@ test('staleMinutes 0 switches the rule off', { options: { staleMinutes: 0 } }, a
   const r = await $.command.run(run('text'))
   expect(r.text).toContain('ancient run')
   expect(r.text).not.toContain('lost')
+})
+
+test('external records from another session stay hidden, do not auto-open the pane, and do not move counts', async ($, on) => {
+  const w = world(on, { sid: 'sess-a' })
+  w.put('other.json', rec({ id: 'other', name: 'other-session-job', session: 'sess-b' }))
+  w.put('other-dead.json', rec({ id: 'other-dead', name: 'other-dead', session: 'sess-b', startedAt: Date.now() - 5 * H, updatedAt: Date.now() - 3 * H }))
+  await $.session.start(session)
+  let r = await $.command.run(run('text'))
+  expect(w.opened).toEqual([])
+  expect(r.text).toContain('nobody here')
+  expect(r.text).toContain('0 working · 0 sleeping · 0 born so far')
+  expect(r.text).not.toContain('other-session-job')
+  expect(r.text).not.toContain('lost')
+  // same-session and unscoped records are visible and auto-open the pane
+  w.put('mine.json', rec({ id: 'mine', name: 'my-session-job', session: 'sess-a' }))
+  w.put('unscoped.json', rec({ id: 'unscoped', name: 'unscoped-job' }))
+  r = await $.command.run(run('text'))
+  expect(r.text).toContain('my-session-job')
+  expect(r.text).toContain('unscoped-job')
+  expect(r.text).not.toContain('other-session-job')
+  expect(r.text).toContain('2 working · 0 sleeping · 2 born so far')
+  expect(w.opened).toContain('agent-zoo')
+})
+
+test('/zoo all reveals other-session runs and /zoo mine hides them again without retiring them', async ($, on) => {
+  const w = world(on, { sid: 'sess-a' })
+  w.put('other.json', rec({ id: 'other', name: 'other-job', session: 'sess-b' }))
+  w.put('other-dead.json', rec({ id: 'other-dead', name: 'other-dead', session: 'sess-b', startedAt: Date.now() - 5 * H, updatedAt: Date.now() - 3 * H }))
+  await $.session.start(session)
+  let r = await $.command.run(run('text'))
+  expect(r.text).toContain('nobody here')
+  expect(r.text).toContain('0 working · 0 sleeping · 0 born so far')
+  await $.command.run(run('all'))
+  r = await $.command.run(run('text'))
+  expect(r.text).toContain('other-job')
+  expect(r.text).toContain('1 working · 0 sleeping · 1 born so far · 1 lost')
+  await $.command.run(run('mine'))
+  r = await $.command.run(run('text'))
+  expect(r.text).toContain('nobody here')
+  expect(r.text).toContain('0 working · 0 sleeping · 0 born so far')
+  expect(r.text).not.toContain('other-job')
+  expect(r.text).not.toContain('lost')
+  // switching back to all proves the hidden record was never retired
+  await $.command.run(run('all'))
+  r = await $.command.run(run('text'))
+  expect(r.text).toContain('other-job')
+  expect(r.text).toContain('1 working · 0 sleeping · 1 born so far · 1 lost')
+})
+
+test('parseExternal drops invalid session types and clamps long session values to 80 chars', async ($, on) => {
+  const w = world(on, { sid: 'x'.repeat(80) })
+  w.put('badnum.json', rec({ id: 'badnum', name: 'bad-num', session: 12345 }))
+  w.put('badobj.json', rec({ id: 'badobj', name: 'bad-obj', session: { id: 'other' } }))
+  w.put('badarr.json', rec({ id: 'badarr', name: 'bad-arr', session: ['other'] }))
+  w.put('long-match.json', rec({ id: 'long-match', name: 'long-match', session: 'x'.repeat(120) }))
+  w.put('long-other.json', rec({ id: 'long-other', name: 'long-other', session: 'y'.repeat(120) }))
+  await $.session.start(session)
+  const r = await $.command.run(run('text'))
+  expect(r.text).toContain('bad-num')
+  expect(r.text).toContain('bad-obj')
+  expect(r.text).toContain('bad-arr')
+  expect(r.text).toContain('long-match')
+  expect(r.text).not.toContain('long-other')
+  expect(r.text).toContain('4 working · 0 sleeping · 4 born so far')
+})
+
+test('when session id cannot be determined, records from every session are visible', async ($, on) => {
+  const w = world(on, { sid: null })
+  w.put('a.json', rec({ id: 'a', name: 'job-a', session: 'sess-a' }))
+  w.put('b.json', rec({ id: 'b', name: 'job-b', session: 'sess-b' }))
+  await $.session.start(session)
+  const r = await $.command.run(run('text'))
+  expect(r.text).toContain('job-a')
+  expect(r.text).toContain('job-b')
+  expect(r.text).toContain('2 working · 0 sleeping · 2 born so far')
 })
