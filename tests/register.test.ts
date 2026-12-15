@@ -263,3 +263,93 @@ test('subagents are tagged with the current session and stay visible across /zoo
   expect(r.text).toContain('showing this session only')
   expect(r.text).toContain('1 working')
 })
+
+// A finished agent is not a zoo resident: late events (a delayed notification after a session resume or compaction)
+// must not bring its critter back, and a working critter whose agent the engine lists as finished must go to sleep.
+const gone = async (w: ReturnType<typeof world>) => {
+  await new Promise(res => setTimeout(res, 1800)) // past sleepSeconds and the poof animation
+  await w.clock.advance(350)
+  await w.clock.advance(350)
+}
+
+test('a late tool call from an agent the engine lists as completed does not revive a critter that went poof', { options: { sleepSeconds: 0.1 } }, async ($, on) => {
+  const w = world(on)
+  const st = statuses(on, {})
+  await $.session.start(session)
+  const s = await spawn($, 'Explore', 'finished job')
+  await $.turn.complete(done(s.agentId!))
+  await gone(w)
+  st[s.agentId!] = 'completed'
+  await $.tool.call({ tool: 'Grep', pattern: 'x', agentId: s.agentId })
+  const r = await $.command.run(run('text'))
+  expect(r.text).toContain('nobody here')
+})
+
+test('a late tool call revives nobody when the engine no longer lists the agent at all', { options: { sleepSeconds: 0.1 } }, async ($, on) => {
+  const w = world(on)
+  statuses(on, {})
+  await $.session.start(session)
+  const s = await spawn($, 'Explore', 'finished job')
+  await $.turn.complete(done(s.agentId!))
+  await gone(w)
+  await $.tool.call({ tool: 'Grep', pattern: 'x', agentId: s.agentId })
+  const r = await $.command.run(run('text'))
+  expect(r.text).toContain('nobody here')
+})
+
+test('a sleeping critter is not woken by a late spawn event when the engine lists its agent as completed', async ($, on) => {
+  world(on, { fixedId: 'a1' })
+  const st = statuses(on, {})
+  await $.session.start(session)
+  const s = await spawn($, 'general-purpose', 'long job')
+  await $.turn.complete(done(s.agentId!))
+  st[s.agentId!] = 'completed'
+  await spawn($, 'general-purpose', 'long job')
+  const r = await $.command.run(run('text'))
+  expect(r.text).toContain('0 working · 1 sleeping · 1 born so far')
+})
+
+test('a spawn event for an agent that is already finished in the engine list does not give birth to a critter', async ($, on) => {
+  world(on, { fixedId: 'a9' })
+  statuses(on, { a9: 'completed' })
+  await $.session.start(session)
+  await spawn($, 'general-purpose', 'replayed job')
+  const r = await $.command.run(run('text'))
+  expect(r.text).toContain('nobody here')
+  expect(r.text).toContain('0 born so far')
+})
+
+test('a working critter whose agent the engine lists as completed falls asleep at the next poll, even without turn.complete', async ($, on) => {
+  const w = world(on)
+  const st = statuses(on, {})
+  await $.session.start(session)
+  const s = await spawn($, 'general-purpose', 'missed end')
+  st[s.agentId!] = 'running'
+  await w.clock.advance(3000)
+  let r = await $.command.run(run('text'))
+  expect(r.text).toContain('1 working · 0 sleeping')
+  st[s.agentId!] = 'completed'
+  await w.clock.advance(3000)
+  r = await $.command.run(run('text'))
+  expect(r.text).toContain('0 working · 1 sleeping')
+})
+
+test('a critter whose agent is not in the list yet is not put to sleep by the poll (spawn race)', async ($, on) => {
+  const w = world(on)
+  statuses(on, {})
+  await $.session.start(session)
+  await spawn($, 'general-purpose', 'just born')
+  await w.clock.advance(3000)
+  const r = await $.command.run(run('text'))
+  expect(r.text).toContain('1 working · 0 sleeping')
+})
+
+test('an agent.report for a plainly working critter puts it to sleep', async ($, on) => {
+  world(on)
+  on('agent.report', ($, e) => ({ text: e.text }))
+  await $.session.start(session)
+  const s = await spawn($, 'general-purpose', 'reported job')
+  await $.agent.report({ agentId: s.agentId!, subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: 'report' })
+  const r = await $.command.run(run('text'))
+  expect(r.text).toContain('0 working · 1 sleeping')
+})

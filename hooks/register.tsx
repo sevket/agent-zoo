@@ -15,6 +15,10 @@ import type { Register, EngineInterface, FsEntry } from 'claude-code'
 // Lost critters: a working critter that has not had a single event for staleMinutes (default 2 h) is dropped — its
 // `turn.complete` never came (a subagent that was killed with its session) or its publisher died without a final write.
 //
+// Finished agents: the engine's own agent list is the judge. A critter whose agent the list shows as finished
+// (completed / failed / killed ...) is never left working, and a late event (a delayed notification after a session
+// resume or a compaction) for a finished agent neither gives birth to a critter nor wakes one that is asleep or gone.
+//
 // Is the pane open: not a flag but `$.ui.panes()` (the flag went stale when the person closed it with X). If the person
 // closed it, it is not reopened while that party is still working; the next party (a birth while nobody works) reopens it (autoOpen).
 // /zoo opens/refreshes, /zoo close closes, /zoo text gives plain text. The only file access is listing and reading the
@@ -122,6 +126,7 @@ let frame = 0
 let ticker: { cancel: () => void } | null = null
 let poller: { cancel: () => void } | null = null
 let pollN = 0
+let lastTickAt = 0
 let scanning = 0 // scans queued or running
 let scanChain: Promise<void> = Promise.resolve()
 let externalPath: string | null | undefined
@@ -360,6 +365,8 @@ function startPoller($: EngineInterface) {
       pollN++
       if (!scanning && (zoo.length || isPaneOpen || pollN % IDLE_POLL_EVERY === 0)) void scanExternal($).catch(() => undefined)
       void reconcileWaits($).catch(() => undefined)
+      // The animation timer died without us noticing (a handle from before a session swap): start a new one.
+      if (zoo.length && Date.now() - lastTickAt > TICK_MS * 8) { stopTicker(); startTicker($) }
     })
   } catch { poller = null }
 }
@@ -369,12 +376,19 @@ function startPoller($: EngineInterface) {
 // the engine lists it as `waiting` (or still `running`/`pending`) and its report comes later. turn.complete alone
 // does not tell the two apart, so the engine's own list decides. Unknown (no list) falls back to sleeping, as before.
 const BUSY = new Set(['running', 'waiting', 'pending'])
+const FINISHED = new Set(['completed', 'failed', 'killed', 'stopped', 'cancelled', 'canceled', 'aborted', 'error'])
+const LIST_TIMEOUT_MS = 2500
 async function agentStatuses($: EngineInterface): Promise<Map<string, string> | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const list = await $.agent.list()
+    // a list that never answers must not freeze the reconcile loop: give up after a moment (= unknown)
+    const list = await Promise.race([
+      $.agent.list(),
+      new Promise<null>(res => { timer = setTimeout(() => res(null), LIST_TIMEOUT_MS) }),
+    ])
     if (!Array.isArray(list)) return null
     return new Map(list.map(a => [a.id, a.status as string]))
-  } catch { return null }
+  } catch { return null } finally { clearTimeout(timer) }
 }
 function putToSleep($: EngineInterface, c: Critter, durationMs?: number) {
   c.phase = 'sleeping'
@@ -386,17 +400,22 @@ function putToSleep($: EngineInterface, c: Critter, durationMs?: number) {
   $.ui.invalidate('ui.render')
 }
 let reconciling = false
-/** For every critter waiting on its background work: still busy → keep it (and fresh); ended or gone → sleep. */
+/**
+ * For every working subagent critter, the engine's list decides. Waiting on background work: still busy → keep it
+ * (and fresh); ended or gone → sleep. Any other working critter: listed as finished → sleep (its turn.complete was
+ * missed); busy or not listed (yet) → leave it alone.
+ */
 async function reconcileWaits($: EngineInterface) {
-  if (reconciling || !zoo.some(c => c.bgSince !== undefined)) return
+  if (reconciling || !zoo.some(c => c.phase === 'working' && !c.ext)) return
   reconciling = true
   try {
     const st = await agentStatuses($)
     if (!st) return
     const now = Date.now()
     for (const c of zoo) {
-      if (c.bgSince === undefined || c.phase !== 'working') continue
+      if (c.ext || c.phase !== 'working') continue
       const s = st.get(c.id)
+      if (c.bgSince === undefined) { if (s !== undefined && FINISHED.has(s)) putToSleep($, c); continue }
       if (s !== undefined && BUSY.has(s)) c.lastEventAt = now
       else putToSleep($, c)
     }
@@ -418,14 +437,24 @@ async function openPane($: EngineInterface): Promise<boolean> {
 // A subagent that stops to wait for its own background work and resumes later reports again under the same
 // agentId (another agent.spawn, or tool calls after its turn.complete). That is the same critter waking up, not a
 // birth: it goes back to working (out of `retired` if it already went poof), nothing is pushed and `born` does not move.
-function wake($: EngineInterface, id: string): Critter | undefined {
+async function wake($: EngineInterface, id: string): Promise<Critter | 'finished' | undefined> {
   let c = zoo.find(x => x.id === id)
-  if (!c) {
-    const r = retired.get(id)
-    if (!r) return undefined
-    retired.delete(id)
-    c = r
-    zoo.push(c)
+  const known = c ?? retired.get(id)
+  if (!known) return undefined
+  if (known.phase !== 'working') {
+    // A critter that is asleep or gone comes back only when the engine's list says its agent runs again. A late
+    // event for a finished agent (a delayed notification after a session resume) must not revive it.
+    const st = await agentStatuses($)
+    if (st) {
+      const s = st.get(id)
+      if (s === undefined || !BUSY.has(s)) return 'finished'
+    }
+    c = zoo.find(x => x.id === id) // the zoo may have moved while we asked
+    if (!c) {
+      retired.delete(id)
+      c = known
+      zoo.push(c)
+    }
   }
   if (c.phase !== 'working') {
     c.phase = 'working'
@@ -443,6 +472,7 @@ function wake($: EngineInterface, id: string): Critter | undefined {
 function tick($: EngineInterface) {
   frame = (frame + 1) % 1_000_000
   const now = Date.now()
+  lastTickAt = now
   const stale = staleMs()
   for (let i = zoo.length - 1; i >= 0; i--) {
     const c = zoo[i]
@@ -461,10 +491,11 @@ function tick($: EngineInterface) {
     }
   }
   if (!zoo.length) { closedByPerson = false; stopTicker() }
-  $.ui.invalidate('ui.render')
+  try { $.ui.invalidate('ui.render') } catch { /* a throwing timer callback may get cancelled by the engine: stay alive */ }
 }
 function startTicker($: EngineInterface) {
   if (ticker || !zoo.length) return
+  lastTickAt = Date.now()
   try { ticker = $.clock.every(TICK_MS, () => tick($)) } catch { ticker = null }
 }
 function stopTicker() { ticker?.cancel(); ticker = null }
@@ -547,7 +578,13 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: COMMAND, description: 'Subagent zoo: who was born, what they are doing, who is sleeping (pane)', argumentHint: '[close|text|all|mine]' })
     await refreshSessionId($)
+    // session.start also arrives when a session is resumed or swapped in: timer handles from before it may be dead
+    // (and would block new ones for good). Replace them; the critters themselves are kept.
+    stopTicker()
+    poller?.cancel()
+    poller = null
     startPoller($)
+    startTicker($)
     void scanExternal($).catch(() => undefined)
     return next(e)
   })
@@ -555,7 +592,10 @@ export const register: Register = (on, options) => {
   on('agent.spawn', async ($, e, next) => {
     const r = await next(e)
     if (r.deny === undefined && r.agentId) {
-      if (wake($, r.agentId)) return r
+      if (await wake($, r.agentId)) return r
+      // An agent the engine already lists as finished is not born (a replayed or delayed spawn event).
+      const listed = (await agentStatuses($))?.get(r.agentId)
+      if (listed !== undefined && FINISHED.has(listed)) return r
       await refreshSessionId($)
       // A new party starts when nobody is working any more (sleeping critters do not count): a person who closed
       // the pane during the last party gets it back for the next one.
@@ -589,8 +629,8 @@ export const register: Register = (on, options) => {
   on('tool.call', async ($, e, next) => {
     const id = (e as { agentId?: string }).agentId
     if (id) {
-      const c = wake($, id) // a tool call from a sleeping or vanished critter means it resumed
-      if (c) {
+      const c = await wake($, id) // a tool call from a sleeping or vanished critter means it resumed (if its agent runs)
+      if (c && c !== 'finished') {
         c.tools++
         c.last = labelOf(e as unknown as Record<string, unknown>)
         c.history = [...c.history, c.last].slice(-HISTORY)
@@ -651,11 +691,12 @@ export const register: Register = (on, options) => {
     return r
   })
 
-  // The agent's report on its way to the loop that waits for it: the run is over (completed, failed or stopped).
+  // The agent's report on its way to the loop that waits for it: the run is over (completed, failed or stopped),
+  // whether or not its turn.complete was seen.
   on('agent.report', async ($, e, next) => {
     const r = await next(e)
     const c = zoo.find(x => x.id === e.agentId)
-    if (c && c.phase === 'working' && c.bgSince !== undefined) putToSleep($, c)
+    if (c && c.phase === 'working') putToSleep($, c)
     return r
   }).catch(($, e, next) => next(e))
 
